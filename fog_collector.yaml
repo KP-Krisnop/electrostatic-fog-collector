@@ -1,0 +1,186 @@
+esphome:
+  name: fog-collector
+  friendly_name: Fog Collector
+  on_boot:
+    priority: -10
+    then:
+      - script.execute:
+          id: play_sound
+          pattern: "power_on:d=4,o=5,b=200:c6,g5,c6"
+
+esp8266:
+  board: nodemcuv2 # Changed to NodeMCU to support more pins comfortably
+
+i2c:
+  sda: GPIO4
+  scl: GPIO5
+  scan: true
+
+# WiFi configuration with Captive Portal for "connect from anywhere"
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+  ap:
+    ssid: !secret fallback_ap_ssid
+    password: !secret fallback_ap_password
+  on_connect:
+    then:
+      - script.execute:
+          id: play_sound
+          pattern: "wifi_connected:d=4,o=5,b=200:c,e,g,8c6"
+  on_disconnect:
+    then:
+      - script.execute:
+          id: play_sound
+          pattern: "wifi_disconnected:d=4,o=5,b=200:g,e,c"
+
+captive_portal:
+
+# Home Assistant Integration via MQTT
+mqtt:
+  broker: !secret mqtt_broker # e.g., "192.168.1.100" or "broker.example.com"
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  # Set retain to true so HA sees the state immediately upon connection
+  birth_message:
+    topic: fog_collector/status
+    payload: online
+  will_message:
+    topic: fog_collector/status
+    payload: offline
+
+# Native API (Optional, but good for local HA discovery)
+# api:
+#   password: ""
+
+ota:
+  - platform: esphome
+
+logger:
+  level: DEBUG
+
+output:
+  - platform: esp8266_pwm
+    pin: GPIO14
+    id: buzzer_out
+
+rtttl:
+  output: buzzer_out
+  id: my_buzzer
+
+script:
+  - id: play_sound
+    parameters:
+      pattern: string
+    then:
+      - rtttl.play: !lambda "return pattern;"
+
+globals:
+  - id: auto_mode
+    type: bool
+    restore_value: true
+    initial_value: "true"
+
+# Sensors
+sensor:
+  - platform: dht
+    pin:
+      number: GPIO12 # Moved back from GPIO14 to free D5 for Buzzer
+      mode:
+        input: true
+        pullup: false
+    model: DHT11
+    update_interval: 1s
+    temperature:
+      name: "Fog Collector Temperature"
+    humidity:
+      name: "Fog Collector Humidity"
+      id: hum_sensor
+      on_value_range:
+        - above: 70.0
+          then:
+            - if:
+                condition:
+                  lambda: "return id(auto_mode);"
+                then:
+                  - switch.turn_on: relay_switch
+        - below: 65.0
+          then:
+            - if:
+                condition:
+                  lambda: "return id(auto_mode);"
+                then:
+                  - switch.turn_off: relay_switch
+
+  - platform: ina226
+    address: 0x40
+    shunt_resistance: 0.01 ohm
+    current:
+      name: "Fog Collector Current"
+    power:
+      name: "Fog Collector Power"
+    bus_voltage:
+      name: "Fog Collector Bus Voltage"
+      id: battery_voltage
+      on_value_range:
+        - below: 14.0
+          then:
+            - globals.set:
+                id: auto_mode
+                value: "false"
+            - switch.turn_off: relay_switch
+            - script.execute:
+                id: play_sound
+                pattern: "low_batt:d=4,o=5,b=80:8e6,8e6,8e6"
+    shunt_voltage:
+      name: "Fog Collector Shunt Voltage"
+
+# Switches (Relay)
+switch:
+  - platform: gpio
+    pin: GPIO13
+    name: "Fog Collector Relay"
+    id: relay_switch
+    inverted: false
+    on_turn_on:
+      - if:
+          condition:
+            lambda: "return id(battery_voltage).state < 14.0;"
+          then:
+            - switch.turn_off: relay_switch
+            - script.execute:
+                id: play_sound
+                pattern: "low_batt:d=4,o=5,b=80:8e6,8e6,8e6"
+          else:
+            - script.execute:
+                id: play_sound
+                pattern: "relay_on:d=4,o=5,b=200:8c6,8e6"
+    on_turn_off:
+      - if:
+          condition:
+            lambda: "return id(battery_voltage).state >= 14.0;"
+          then:
+            - script.execute:
+                id: play_sound
+                pattern: "relay_off:d=4,o=5,b=200:8e6,8c6"
+
+  - platform: template
+    name: "Fog Collector Auto Mode"
+    id: auto_mode_switch
+    lambda: |-
+      return id(auto_mode);
+    turn_on_action:
+      - globals.set:
+          id: auto_mode
+          value: "true"
+      - script.execute:
+          id: play_sound
+          pattern: "auto_on:d=4,o=5,b=200:c6,g6"
+    turn_off_action:
+      - globals.set:
+          id: auto_mode
+          value: "false"
+      - script.execute:
+          id: play_sound
+          pattern: "auto_off:d=4,o=5,b=200:g6,c6"
